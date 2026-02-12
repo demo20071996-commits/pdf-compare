@@ -1694,15 +1694,30 @@ def create_summary(old_pdf, new_pdf, diffs, out_pdf):
     c.setFillColor(black)
     c.drawCentredString(w/2, h-70, "Compare Results")
 
-    c.setFont("Helvetica-Bold", 10)
-    c.drawString(50, h-130, "Old File:")
-    c.drawRightString(w-50, h-130, "New File:")
-    c.setFont("Helvetica", 10)
-    c.drawString(50, h-150, o["name"])
-    c.drawRightString(w-50, h-150, n["name"])
+    # Header details are dynamic: they come from the actual input PDF metadata.
+    c.setFont("Helvetica", 12)
+    c.setFillColor(HexColor("#888"))
+    c.drawCentredString(110, h-130, "Old File:")
+    c.drawCentredString(w-110, h-130, "New File:")
+
+    c.setFillColor(HexColor("#444"))
+    c.setFont("Helvetica-Bold", 14)
+    c.drawCentredString(110, h-155, o["name"])
+    c.drawCentredString(w-110, h-155, n["name"])
+
+    c.setFont("Helvetica-Bold", 14)
+    c.setFillColor(HexColor("#888"))
+    c.drawCentredString(110, h-182, f'{o["pages"]} pages ({o["size"]})')
+    c.drawCentredString(w-110, h-182, f'{n["pages"]} pages ({n["size"]})')
+
+    c.setFont("Helvetica", 13)
+    c.setFillColor(HexColor("#7f7f7f"))
+    c.drawCentredString(110, h-208, o["modified"])
+    c.drawCentredString(w-110, h-208, n["modified"])
 
     c.setFillColor(HexColor("#999"))
-    c.drawCentredString(w/2, h-170, "versus")
+    c.setFont("Helvetica", 16)
+    c.drawCentredString(w/2, h-165, "versus")
 
     # Summary Stats
     y = h-250
@@ -1728,23 +1743,40 @@ def create_summary(old_pdf, new_pdf, diffs, out_pdf):
 def add_group_comment(page, x, y, before_words, after_words):
     before_text = " ".join(before_words).strip()
     after_text = " ".join(after_words).strip()
-    popup_text = f"BEFORE:\n{before_text or '(none)'}\n\nAFTER:\n{after_text or '(none)'}"
-
-    # Use a standard Note icon at the margin
-    annot = page.add_text_annot((x, y), popup_text)
-    
     if before_text and not after_text:
-        color = (1, 0.3, 0.3)  # Red for Delete
         subject = "DELETE"
     elif after_text and not before_text:
-        color = (0.4, 0.7, 1)  # Blue for Insert
         subject = "INSERT"
     else:
-        color = (1, 0.85, 0.3) # Yellow for Replace
         subject = "REPLACE"
 
+    popup_text = (
+        f"[Old]: \"{before_text or '(none)'}\"\n"
+        f"[New]: \"{after_text or '(none)'}\""
+    )
+
+    # Force comment-bubble icon style in viewers that honor icon at creation.
+    try:
+        annot = page.add_text_annot((x, y), popup_text, icon="Comment")
+    except TypeError:
+        # Backward-compatible fallback for older PyMuPDF versions.
+        annot = page.add_text_annot((x, y), popup_text)
+
+    if before_text and not after_text:
+        color = (1, 0.3, 0.3)  # Red for Delete
+    elif after_text and not before_text:
+        color = (0.4, 0.7, 1)  # Blue for Insert
+    else:
+        color = (1, 0.85, 0.3) # Yellow for Replace
+
     annot.set_colors(stroke=color)
-    annot.set_info({"title": "PDF Compare", "subject": subject})
+    annot.set_info({
+        "icon": "Comment",
+        "title": "PDF Compare",
+        "subject": subject
+    })
+    annot.set_open(False)
+    annot.set_flags(4)  # PRINT
     annot.update()
 
 # -------------------------------------------------
@@ -1779,37 +1811,110 @@ def compare_pdfs(old_pdf, new_pdf, output_pdf):
         dmp.diff_cleanupSemantic(diffs)
 
         oi = ni = 0
-        grouped = {}
+        delete_runs = []
+        insert_runs = []
+        replace_runs = []
+        active_delete = None
+        active_insert = None
+
+        def flush_active_runs():
+            nonlocal active_delete, active_insert
+            if active_delete is None and active_insert is None:
+                return
+            if active_delete is not None and active_insert is not None:
+                replace_runs.append({
+                    "before": active_delete["before"] + active_insert["before"],
+                    "after": active_delete["after"] + active_insert["after"],
+                    "y": min(active_delete["y"], active_insert["y"]),
+                    "x": max(active_delete["x"], active_insert["x"]),
+                    "old_rects": active_delete["old_rects"] + active_insert["old_rects"],
+                    "new_rects": active_delete["new_rects"] + active_insert["new_rects"],
+                })
+            elif active_delete is not None:
+                delete_runs.append(active_delete)
+            else:
+                insert_runs.append(active_insert)
+            active_delete = None
+            active_insert = None
 
         for op, txt in diffs:
             words = txt.split()
             if not words: continue
 
             if op == 0: # No change
+                # Any unchanged segment ends the current change run.
+                flush_active_runs()
                 oi += len(words)
                 ni += len(words)
             elif op == -1: # Deletion
+                # If a complete replace run is already formed, close it before starting a new one.
+                if active_delete is not None and active_insert is not None:
+                    flush_active_runs()
                 for _ in range(len(words)):
                     if oi < len(ow):
                         rect = fitz.Rect(ow[oi][:4])
-                        page.draw_rect(rect, color=None, fill=(1, 0.3, 0.3), fill_opacity=0.3)
-                        line_y = int(rect.y0 // 10) # Grouping key
-                        grouped.setdefault(line_y, {"before":[], "after":[], "y": rect.y0})
-                        grouped[line_y]["before"].append(ow[oi][4])
+                        if active_delete is None:
+                            active_delete = {
+                                "before": [],
+                                "after": [],
+                                "y": rect.y0,
+                                "x": rect.x1,
+                                "old_rects": [],
+                                "new_rects": []
+                            }
+                        active_delete["x"] = max(active_delete["x"], rect.x1)
+                        active_delete["y"] = min(active_delete["y"], rect.y0)
+                        active_delete["before"].append(ow[oi][4])
+                        active_delete["old_rects"].append(rect)
                         oi += 1
             elif op == 1: # Insertion
+                # If a complete replace run is already formed, close it before starting a new one.
+                if active_delete is not None and active_insert is not None:
+                    flush_active_runs()
                 for _ in range(len(words)):
                     if ni < len(nw):
                         rect = fitz.Rect(nw[ni][:4])
-                        page.draw_rect(rect, color=None, fill=(0.4, 0.7, 1), fill_opacity=0.3)
-                        line_y = int(rect.y0 // 10)
-                        grouped.setdefault(line_y, {"before":[], "after":[], "y": rect.y0})
-                        grouped[line_y]["after"].append(nw[ni][4])
+                        if active_insert is None:
+                            active_insert = {
+                                "before": [],
+                                "after": [],
+                                "y": rect.y0,
+                                "x": rect.x1,
+                                "old_rects": [],
+                                "new_rects": []
+                            }
+                        active_insert["x"] = max(active_insert["x"], rect.x1)
+                        active_insert["y"] = min(active_insert["y"], rect.y0)
+                        active_insert["after"].append(nw[ni][4])
+                        active_insert["new_rects"].append(rect)
                         ni += 1
 
+        # Flush trailing changes at end of page diff.
+        flush_active_runs()
+
+        # Draw highlights after classification so replace can be colored distinctly.
+        for data in delete_runs:
+            for rect in data["old_rects"]:
+                page.draw_rect(rect, color=None, fill=(1, 0.3, 0.3), fill_opacity=0.3)
+        for data in insert_runs:
+            for rect in data["new_rects"]:
+                page.draw_rect(rect, color=None, fill=(0.4, 0.7, 1), fill_opacity=0.3)
+        for data in replace_runs:
+            for rect in data["old_rects"] + data["new_rects"]:
+                page.draw_rect(rect, color=None, fill=(1, 0.85, 0.3), fill_opacity=0.3)
+
         # Add Grouped Margin Annotations
-        for data in grouped.values():
-            add_group_comment(page, page.rect.width - 30, data["y"], data["before"], data["after"])
+        for data in delete_runs:
+            icon_x = min(page.rect.width - 20, data["x"] + 6)
+            add_group_comment(page, icon_x, data["y"], data["before"], data["after"])
+
+        for data in insert_runs:
+            icon_x = min(page.rect.width - 20, data["x"] + 6)
+            add_group_comment(page, icon_x, data["y"], data["before"], data["after"])
+
+        for data in replace_runs:
+            icon_x = min(page.rect.width - 20, data["x"] + 6)
+            add_group_comment(page, icon_x, data["y"], data["before"], data["after"])
 
     out.save(output_pdf)
     out.close()
